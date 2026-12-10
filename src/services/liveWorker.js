@@ -1,3 +1,61 @@
+const fs = require("fs");
+
+const MEMORY_LOG_INTERVAL_MS = 15 * 60 * 1000;
+
+function logMemory(label) {
+    const memory = process.memoryUsage();
+
+    const mb = bytes =>
+        `${(bytes / 1024 / 1024).toFixed(1)}MB`;
+
+    let containerMemory = "N/A";
+    let anonymousMemory = "N/A";
+    let fileMemory = "N/A";
+
+    try {
+        const totalBytes = Number(
+            fs.readFileSync(
+                "/sys/fs/cgroup/memory.current",
+                "utf8"
+            ).trim()
+        );
+
+        containerMemory = mb(totalBytes);
+
+        const stats = fs.readFileSync(
+            "/sys/fs/cgroup/memory.stat",
+            "utf8"
+        );
+
+        for (const line of stats.split("\n")) {
+            const [name, value] = line.trim().split(/\s+/);
+
+            if (name === "anon") {
+                anonymousMemory = mb(Number(value));
+            }
+
+            if (name === "file") {
+                fileMemory = mb(Number(value));
+            }
+        }
+    } catch {
+        // Cgroup metrics may be unavailable outside Railway.
+    }
+
+    console.log(
+        `[MEMORY] ${label} | ` +
+        `PID=${process.pid} | ` +
+        `RSS=${mb(memory.rss)} | ` +
+        `HeapUsed=${mb(memory.heapUsed)} | ` +
+        `HeapTotal=${mb(memory.heapTotal)} | ` +
+        `External=${mb(memory.external)} | ` +
+        `ArrayBuffers=${mb(memory.arrayBuffers)} | ` +
+        `Container=${containerMemory} | ` +
+        `Anon=${anonymousMemory} | ` +
+        `File=${fileMemory}`
+    );
+}
+
 const {
     getBrowser,
     getContext
@@ -61,6 +119,10 @@ async function startLiveWorker(deps) {
     } = deps;
 
     let liveLoopRunning = false;
+    
+    let lastIdleMemoryLogAt = 0;
+
+	logMemory("Worker initialized");
 
     console.log("[LIVE] Worker initialized");
 
@@ -68,8 +130,20 @@ async function startLiveWorker(deps) {
         const activeWindow = getActiveWindowConfig();
 
         if (!activeWindow) {
-            return;
-        }
+        const now = Date.now();
+
+	        if (
+	            !liveLoopRunning &&
+	            now - lastIdleMemoryLogAt >= MEMORY_LOG_INTERVAL_MS
+	        ) {
+	            lastIdleMemoryLogAt = now;
+	
+	            logMemory("IDLE");
+	        }
+	
+	        return;
+	    }
+
 
         if (liveLoopRunning) {
             return;
@@ -112,6 +186,7 @@ async function startLiveLoop(options) {
     } = options;
 	
 	let windowEndedNormally = false;
+	let lastActiveMemoryLogAt = 0;
     let browser = null;
     const resources = [];
 
@@ -122,9 +197,14 @@ async function startLiveLoop(options) {
     await maybeSendWindowEvent("heartbeat", activeWindow);
 
     try {
-        browser = await getBrowser();
-        console.log("[LIVE] Chromium browser started");
+        logMemory("Before Chromium launch");
 
+		browser = await getBrowser();
+		
+		console.log("[LIVE] Chromium browser started");
+		
+		logMemory("After Chromium launch");
+	
         for (const env of ENVIRONMENTS) {
             const context = await getContext(browser, env);
             const page = await context.newPage();
@@ -154,10 +234,23 @@ async function startLiveLoop(options) {
         }
 
         console.log("[LIVE] All environments initialized. Entering monitoring loop...");
+        
+        logMemory("After PROD/STG initialization");
 
         while (true) {
             const currentWindow = getActiveWindowConfig();
+            
+            const memoryNow = Date.now();
 
+			if (
+			    memoryNow - lastActiveMemoryLogAt >=
+			    MEMORY_LOG_INTERVAL_MS
+			) {
+			    lastActiveMemoryLogAt = memoryNow;
+			
+			    logMemory("ACTIVE");
+			}
+		
             if (!currentWindow) {
                 console.log("[LIVE] Active window ended. Stopping live loop.");
                 windowEndedNormally = true;
@@ -222,7 +315,17 @@ async function startLiveLoop(options) {
         if (browser) {
             await browser.close().catch(() => {});
         }
+        
+        logMemory("After Chromium close");
 
+		const postCloseTimer = setTimeout(() => {
+		    if (!getActiveWindowConfig()) {
+		        logMemory("30 seconds after Chromium close");
+		    }
+		}, 30000);
+		
+		postCloseTimer.unref();
+	
         //await maybeSendWindowEvent("flatline", activeWindow);
         try {
         	if (windowEndedNormally) {
